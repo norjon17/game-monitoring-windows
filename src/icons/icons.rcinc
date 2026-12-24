@@ -1,0 +1,5 @@
+// Included by monitor.rc and ui.rc, so the paths start from their folders.
+#include "../icons/icons.h"
+ICON_APP ICON "../icons/app.ico"
+ICON_WAITING ICON "../icons/waiting.ico"
+ICON_ERROR ICON "../icons/error.ico"

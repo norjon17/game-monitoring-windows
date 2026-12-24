@@ -1,0 +1,4 @@
+#include "version.h"
+#define FILE_TITLE "Game Monitor (background)"
+#include "../version_info.rcinc"
+#include "../icons/icons.rcinc"

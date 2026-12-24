@@ -1,0 +1,8 @@
+#include "version.h"
+#include "../icons/icons.h"
+#include "payload.h"
+#define FILE_TITLE "Game Monitor Setup"
+#include "../version_info.rcinc"
+ICON_APP ICON "../icons/app.ico"
+PAYLOAD_MONITOR RCDATA "GameMonitor.exe"
+PAYLOAD_UI RCDATA "GameMonitorUI.exe"
