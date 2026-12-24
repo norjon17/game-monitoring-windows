@@ -5,7 +5,9 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <cmath>
 #include <map>
+#include <set>
 
 #include "../common/common.h"
 #include "../icons/icons.h"
@@ -14,19 +16,34 @@ namespace {
 
 using namespace gm;
 
-enum Id : int { kStartStop = 100, kOpenLogs, kList, kDetails, kStatusText };
+enum Id : int { kStartStop = 100, kOpenLogs, kList, kDetails, kStatusText, kSearch, kCount, kGroupLabel, kGroupBy, kToggleGroups, kFindKey };
 constexpr UINT_PTR kRefreshTimer = 1;
-constexpr size_t kMaxRows = 1000;
+constexpr size_t kMaxRows = 2000;
 enum Field { kTime, kGame, kKind, kFrameMs, kNormalMs, kFps, kCause, kCulprit, kConfidence, kSummary, kMore, kFieldCount };
+
+enum Column { kColTime, kColGame, kColKind, kColLength, kColCause, kColCertainty, kColumnCount };
+constexpr const wchar_t* kTitles[kColumnCount] = {L"Time", L"Game", L"What", L"Length", L"Most likely cause", L"Certainty"};
+enum GroupBy { kByCause, kByGame, kByKind, kNoGroups };
+constexpr const wchar_t* kGroupNames[] = {L"Program / cause", L"Game", L"What happened", L"Nothing (one list)"};
 
 struct Row {
     std::vector<std::wstring> fields;
+    uint32_t id = 0;  // stays the same while the list is sorted or filtered
+    double length = 0, certainty = 0;
 };
 
-HWND g_window, g_status, g_startStop, g_openLogs, g_list, g_details;
+HWND g_window, g_status, g_startStop, g_openLogs, g_search, g_count, g_groupLabel, g_groupBy, g_toggleGroups, g_list, g_details;
 HFONT g_font;
 UINT g_dpi = 96;
-std::vector<Row> g_rows;  // oldest first
+std::vector<Row> g_rows;  // oldest first, ids without gaps
+uint32_t g_nextId = 0;
+std::vector<uint32_t> g_shown;  // ids in the order of the list
+int g_sortColumn = kColTime;
+bool g_sortDescending = true;
+GroupBy g_grouping = kByCause;
+std::vector<std::wstring> g_groups;    // index = group id in the list
+std::set<std::wstring> g_collapsed;    // groups the user closed
+bool g_rebuilding = false;
 std::string g_partialLine;
 LONGLONG g_readUpTo = 0;
 bool g_running = false;
@@ -34,8 +51,7 @@ uint64_t g_startClickedAt = 0;
 
 int Scale(int value) { return MulDiv(value, static_cast<int>(g_dpi), 96); }
 
-const wchar_t* ConfidenceWord(const std::wstring& value) {
-    const double confidence = _wtof(value.c_str());
+const wchar_t* ConfidenceWord(double confidence) {
     return confidence >= 0.7 ? L"High" : confidence >= 0.4 ? L"Medium" : L"Low";
 }
 
@@ -51,6 +67,9 @@ bool AddLine(const std::string& line) {
         start = tab + 1;
     }
     if (row.fields.size() != kFieldCount || row.fields[kTime] == L"time") return false;
+    row.id = g_nextId++;
+    row.length = _wtof(row.fields[kFrameMs].c_str());
+    row.certainty = _wtof(row.fields[kConfidence].c_str());
     g_rows.push_back(std::move(row));
     return true;
 }
@@ -91,9 +110,62 @@ int ReadNewRows() {
     return added;
 }
 
-const Row* SelectedRow() {
-    const int index = ListView_GetNextItem(g_list, -1, LVNI_SELECTED);
-    return index >= 0 && index < static_cast<int>(g_rows.size()) ? &g_rows[g_rows.size() - 1 - index] : nullptr;
+const Row* RowOfId(uint32_t id) {
+    const size_t index = g_rows.empty() ? 0 : id - g_rows.front().id;
+    return index < g_rows.size() ? &g_rows[index] : nullptr;
+}
+
+const Row* RowAt(int listIndex) {
+    return listIndex >= 0 && listIndex < static_cast<int>(g_shown.size()) ? RowOfId(g_shown[listIndex]) : nullptr;
+}
+
+const Row* SelectedRow() { return RowAt(ListView_GetNextItem(g_list, -1, LVNI_SELECTED)); }
+
+// "game (loading data)" -> "The game: loading data"
+std::wstring CauseLabel(const std::wstring& culprit) {
+    if (culprit == L"game") return L"The game itself";
+    if (culprit == L"unknown") return L"Not clear";
+    if (culprit.starts_with(L"game (") && culprit.back() == L')') return L"The game: " + culprit.substr(6, culprit.size() - 7);
+    return culprit;
+}
+
+std::wstring CellText(const Row& row, int column) {
+    const auto& f = row.fields;
+    switch (column) {
+        case kColTime: return f[kTime].substr(0, 19);
+        case kColGame: return f[kGame];
+        case kColKind: return f[kKind];
+        case kColLength: return f[kKind] == L"FPS drop" ? f[kFps] + L" FPS" : f[kFrameMs] + L" ms";
+        case kColCause: return CauseLabel(f[kCulprit]);
+        case kColCertainty: return ConfidenceWord(row.certainty);
+        default: return {};
+    }
+}
+
+std::wstring GroupOf(const Row& row) {
+    return CellText(row, g_grouping == kByCause ? kColCause : g_grouping == kByGame ? kColGame : kColKind);
+}
+
+// True if every word of the search is somewhere in the row or its details.
+bool Matches(const Row& row, const std::vector<std::wstring>& words) {
+    if (words.empty()) return true;
+    std::wstring text;
+    for (int column = 0; column < kColumnCount; ++column) text += CellText(row, column) + L'\n';
+    text += row.fields[kSummary] + L'\n' + row.fields[kMore];
+    return std::all_of(words.begin(), words.end(), [&](const std::wstring& word) {
+        return FindStringOrdinal(FIND_FROMSTART, text.c_str(), static_cast<int>(text.size()), word.c_str(),
+                                 static_cast<int>(word.size()), TRUE) >= 0;
+    });
+}
+
+bool SortsBefore(const Row& a, const Row& b) {
+    int order = 0;
+    if (g_sortColumn == kColLength) order = a.length < b.length ? -1 : a.length > b.length;
+    else if (g_sortColumn == kColCertainty) order = a.certainty < b.certainty ? -1 : a.certainty > b.certainty;
+    else if (g_sortColumn != kColTime) order = lstrcmpiW(CellText(a, g_sortColumn).c_str(), CellText(b, g_sortColumn).c_str());
+    if (g_sortColumn == kColTime) return g_sortDescending ? a.id > b.id : a.id < b.id;
+    if (order == 0) return a.id > b.id;  // newest first among equals
+    return g_sortDescending ? order > 0 : order < 0;
 }
 
 // ---- Display ---------------------------------------------------------------
@@ -103,17 +175,21 @@ void ShowDetails() {
     if (const Row* row = SelectedRow()) {
         const auto& f = row->fields;
         text = f[kKind] + L" in " + f[kGame] + L" at " + f[kTime] + L"\r\nThis frame took " + f[kFrameMs] +
-               L" ms. Normal is " + f[kNormalMs] + L" ms.\r\n\r\nMost likely cause: " + f[kCulprit] + L"\r\n" +
-               f[kSummary] + L".\r\nCertainty: " + ConfidenceWord(f[kConfidence]) + L"\r\n\r\n";
+               L" ms. Normal is " + f[kNormalMs] + L" ms.\r\n\r\nMost likely cause: " + CauseLabel(f[kCulprit]) + L"\r\n" +
+               f[kSummary] + L".\r\nCertainty: " + ConfidenceWord(row->certainty) + L"\r\n\r\n";
         std::wstring more = f[kMore];
         for (size_t at; (at = more.find(L" | ")) != std::wstring::npos;) more.replace(at, 3, L"\r\n");
         text += more;
     } else if (g_rows.empty()) {
         text = L"No stutters recorded yet.\r\n\r\n1. Click Start monitoring and accept the Windows prompt.\r\n"
                L"2. Play your game. You can close this window.\r\n3. Come back here after a stutter.";
+    } else if (g_shown.empty()) {
+        text = L"No stutter matches this search.\r\n\r\nThe search also looks inside the details. Press Esc to clear it.";
     } else {
         std::map<std::wstring, int> counts;
-        for (const Row& r : g_rows) ++counts[r.fields[kGame] + L": " + r.fields[kCulprit]];
+        for (const uint32_t id : g_shown) {
+            if (const Row* r = RowOfId(id)) ++counts[CauseLabel(r->fields[kCulprit]) + L"  (" + r->fields[kGame] + L")"];
+        }
         std::vector<std::pair<int, std::wstring>> sorted;
         for (const auto& [cause, count] : counts) sorted.emplace_back(count, cause);
         std::sort(sorted.rbegin(), sorted.rend());
@@ -162,19 +238,140 @@ void ShowStatus() {
     }
 }
 
+void ShowSortArrow() {
+    const HWND header = ListView_GetHeader(g_list);
+    for (int i = 0; i < kColumnCount; ++i) {
+        HDITEMW item{HDI_FORMAT};
+        Header_GetItem(header, i, &item);
+        item.fmt &= ~(HDF_SORTUP | HDF_SORTDOWN);
+        if (i == g_sortColumn) item.fmt |= g_sortDescending ? HDF_SORTDOWN : HDF_SORTUP;
+        Header_SetItem(header, i, &item);
+    }
+}
+
+void RememberCollapsedGroups() {
+    for (int i = 0; i < static_cast<int>(g_groups.size()); ++i) {
+        if (ListView_GetGroupState(g_list, i, LVGS_COLLAPSED)) g_collapsed.insert(g_groups[i]);
+        else g_collapsed.erase(g_groups[i]);
+    }
+}
+
+// The group with the most stutters comes first.
+void AddGroups(std::map<std::wstring, int>& groupIds) {
+    struct Total { int count = 0; double longest = 0; };
+    std::map<std::wstring, Total> totals;
+    for (const uint32_t id : g_shown) {
+        const Row& row = *RowOfId(id);
+        Total& total = totals[GroupOf(row)];
+        ++total.count;
+        if (row.fields[kKind] != L"FPS drop") total.longest = (std::max)(total.longest, row.length);
+    }
+    std::vector<std::pair<std::wstring, Total>> sorted(totals.begin(), totals.end());
+    std::stable_sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.second.count > b.second.count; });
+    for (const auto& [name, total] : sorted) {
+        std::wstring header = name + L"  -  " + std::to_wstring(total.count) + (total.count == 1 ? L" time" : L" times");
+        if (total.longest > 0) header += L", longest " + std::to_wstring(std::lround(total.longest)) + L" ms";
+        LVGROUP group{sizeof(group)};
+        group.mask = LVGF_HEADER | LVGF_GROUPID | LVGF_STATE;
+        group.pszHeader = header.data();
+        group.iGroupId = static_cast<int>(g_groups.size());
+        group.stateMask = LVGS_COLLAPSIBLE | LVGS_COLLAPSED;
+        group.state = LVGS_COLLAPSIBLE | (g_collapsed.contains(name) ? LVGS_COLLAPSED : 0);
+        ListView_InsertGroup(g_list, -1, &group);
+        groupIds[name] = group.iGroupId;
+        g_groups.push_back(name);
+    }
+}
+
+// Fills the list again after new rows or another search, sorting or grouping.
+// Keeps the selected stutter, the closed groups and, if asked, the scroll position.
+void RebuildList(bool keepScroll) {
+    const Row* selectedRow = SelectedRow();
+    const uint32_t selected = selectedRow ? selectedRow->id : UINT32_MAX;
+    const int scroll = keepScroll ? GetScrollPos(g_list, SB_VERT) : 0;
+    RememberCollapsedGroups();
+
+    std::vector<std::wstring> words;
+    std::wstring search(static_cast<size_t>(GetWindowTextLengthW(g_search)) + 1, L'\0');
+    search.resize(GetWindowTextW(g_search, search.data(), static_cast<int>(search.size())));
+    for (size_t at = 0; (at = search.find_first_not_of(L' ', at)) != std::wstring::npos;) {
+        const size_t end = (std::min)(search.find(L' ', at), search.size());
+        words.push_back(search.substr(at, end - at));
+        at = end;
+    }
+
+    g_rebuilding = true;
+    SetWindowRedraw(g_list, FALSE);
+    ListView_DeleteAllItems(g_list);
+    ListView_RemoveAllGroups(g_list);
+    g_groups.clear();
+    g_shown.clear();
+    for (const Row& row : g_rows) {
+        if (Matches(row, words)) g_shown.push_back(row.id);
+    }
+    std::sort(g_shown.begin(), g_shown.end(), [](uint32_t a, uint32_t b) { return SortsBefore(*RowOfId(a), *RowOfId(b)); });
+
+    std::map<std::wstring, int> groupIds;
+    ListView_EnableGroupView(g_list, g_grouping != kNoGroups);
+    if (g_grouping != kNoGroups) AddGroups(groupIds);
+    ListView_SetItemCount(g_list, static_cast<int>(g_shown.size()));
+    int selectedIndex = -1;
+    for (int i = 0; i < static_cast<int>(g_shown.size()); ++i) {
+        LVITEMW item{LVIF_TEXT};
+        item.iItem = i;
+        item.pszText = LPSTR_TEXTCALLBACKW;
+        if (g_grouping != kNoGroups) {
+            item.mask |= LVIF_GROUPID;
+            item.iGroupId = groupIds[GroupOf(*RowOfId(g_shown[i]))];
+        }
+        ListView_InsertItem(g_list, &item);
+        for (int column = 1; column < kColumnCount; ++column) ListView_SetItemText(g_list, i, column, LPSTR_TEXTCALLBACKW);
+        if (g_shown[i] == selected) selectedIndex = i;
+    }
+    if (selectedIndex >= 0) {
+        ListView_SetItemState(g_list, selectedIndex, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    }
+    SetWindowRedraw(g_list, TRUE);
+    if (scroll > 0) {
+        // Grouped lists scroll by pixel, others by row.
+        RECT line{};
+        ListView_GetItemRect(g_list, 0, &line, LVIR_BOUNDS);
+        ListView_Scroll(g_list, 0, g_grouping != kNoGroups ? scroll : scroll * (line.bottom - line.top));
+    } else if (!keepScroll && selectedIndex >= 0) {
+        ListView_EnsureVisible(g_list, selectedIndex, FALSE);
+    }
+    RedrawWindow(g_list, nullptr, nullptr, RDW_ERASE | RDW_FRAME | RDW_INVALIDATE | RDW_ALLCHILDREN);
+    g_rebuilding = false;
+
+    std::wstring count = std::to_wstring(g_shown.size());
+    if (!words.empty()) count += L" of " + std::to_wstring(g_rows.size());
+    SetWindowTextW(g_count, (count + (g_shown.size() == 1 && words.empty() ? L" stutter" : L" stutters")).c_str());
+    ShowDetails();
+}
+
+// Closes every group for an overview, or opens them all if they are closed already.
+void ToggleGroups() {
+    RememberCollapsedGroups();
+    const bool close = std::any_of(g_groups.begin(), g_groups.end(), [](const auto& name) { return !g_collapsed.contains(name); });
+    for (int i = 0; i < static_cast<int>(g_groups.size()); ++i) {
+        ListView_SetGroupState(g_list, i, LVGS_COLLAPSED, close ? LVGS_COLLAPSED : 0);
+    }
+}
+
+void SortBy(int column) {
+    if (column == g_sortColumn) {
+        g_sortDescending = !g_sortDescending;
+    } else {
+        g_sortColumn = column;  // newest, longest and most certain first, names from A to Z
+        g_sortDescending = column == kColTime || column == kColLength || column == kColCertainty;
+    }
+    ShowSortArrow();
+    RebuildList(false);
+}
+
 void Refresh() {
     ShowStatus();
-    if (const int added = ReadNewRows()) {
-        // Newest is on top, so existing rows move down. Keep the same stutter selected.
-        const int selected = ListView_GetNextItem(g_list, -1, LVNI_SELECTED);
-        ListView_SetItemCountEx(g_list, static_cast<int>(g_rows.size()), LVSICF_NOSCROLL);
-        if (selected >= 0) {
-            ListView_SetItemState(g_list, -1, 0, LVIS_SELECTED | LVIS_FOCUSED);
-            ListView_SetItemState(g_list, selected + added, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-        }
-        InvalidateRect(g_list, nullptr, FALSE);
-        ShowDetails();
-    }
+    if (ReadNewRows()) RebuildList(true);
 }
 
 void StartOrStop() {
@@ -209,12 +406,21 @@ void Layout() {
     GetClientRect(g_window, &area);
     const int gap = Scale(10), buttonWidth = Scale(130), buttonHeight = Scale(28);
     const int width = area.right - 2 * gap;
-    const int top = gap + buttonHeight + gap;
+    const int tools = gap + buttonHeight + gap, toolHeight = Scale(24), textTop = tools + Scale(4);
+    const int comboWidth = Scale(160), labelWidth = Scale(62), countWidth = Scale(120), toggleWidth = Scale(110);
+    const int groupLeft = area.right - gap - toggleWidth - gap - comboWidth;
+    const int searchWidth = (std::min)(Scale(360), groupLeft - labelWidth - countWidth - 3 * gap);
+    const int top = tools + toolHeight + gap;
     const int detailsHeight = (std::max)(Scale(120), static_cast<int>(area.bottom) * 38 / 100);
     const int listHeight = (std::max)(Scale(80), static_cast<int>(area.bottom) - top - detailsHeight - 2 * gap);
     MoveWindow(g_status, gap, gap + Scale(5), (std::max)(0, width - 2 * buttonWidth - 2 * gap), buttonHeight - Scale(5), TRUE);
     MoveWindow(g_startStop, area.right - gap - buttonWidth, gap, buttonWidth, buttonHeight, TRUE);
     MoveWindow(g_openLogs, area.right - 2 * (gap + buttonWidth), gap, buttonWidth, buttonHeight, TRUE);
+    MoveWindow(g_search, gap, tools, searchWidth, toolHeight, TRUE);
+    MoveWindow(g_count, gap + searchWidth + gap, textTop, countWidth, toolHeight - Scale(4), TRUE);
+    MoveWindow(g_groupLabel, groupLeft - labelWidth, textTop, labelWidth, toolHeight - Scale(4), TRUE);
+    MoveWindow(g_groupBy, groupLeft, tools, comboWidth, Scale(200), TRUE);
+    MoveWindow(g_toggleGroups, area.right - gap - toggleWidth, tools, toggleWidth, toolHeight, TRUE);
     MoveWindow(g_list, gap, top, width, listHeight, TRUE);
     MoveWindow(g_details, gap, top + listHeight + gap, width, detailsHeight, TRUE);
 }
@@ -224,13 +430,15 @@ void ApplyFont() {
     SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, g_dpi);
     const HFONT old = g_font;
     g_font = CreateFontIndirectW(&metrics.lfMessageFont);
-    for (HWND child : {g_status, g_startStop, g_openLogs, g_list, g_details}) SetWindowFont(child, g_font, TRUE);
+    for (HWND child : {g_status, g_startStop, g_openLogs, g_search, g_count, g_groupLabel, g_groupBy, g_toggleGroups, g_list, g_details}) {
+        SetWindowFont(child, g_font, TRUE);
+    }
     if (old) DeleteObject(old);
 }
 
 void SetColumnWidths() {
-    static constexpr int kWidths[] = {150, 160, 90, 80, 330, 75};
-    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kWidths)); ++i) ListView_SetColumnWidth(g_list, i, Scale(kWidths[i]));
+    static constexpr int kWidths[kColumnCount] = {140, 230, 90, 80, 280, 80};
+    for (int i = 0; i < kColumnCount; ++i) ListView_SetColumnWidth(g_list, i, Scale(kWidths[i]));
 }
 
 void CreateControls(HINSTANCE instance) {
@@ -241,36 +449,34 @@ void CreateControls(HINSTANCE instance) {
     g_status = create(L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS | SS_NOPREFIX, 0, kStatusText);
     g_openLogs = create(L"BUTTON", L"Open logs folder", WS_TABSTOP, 0, kOpenLogs);
     g_startStop = create(L"BUTTON", L"Start monitoring", WS_TABSTOP, 0, kStartStop);
-    g_list = create(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+    g_search = create(L"EDIT", L"", WS_TABSTOP | ES_AUTOHSCROLL, WS_EX_CLIENTEDGE, kSearch);
+    Edit_SetCueBannerTextFocused(g_search, L"Search program, driver, game, date... (Ctrl+F)", TRUE);
+    Edit_LimitText(g_search, 200);
+    g_count = create(L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 0, kCount);
+    g_groupLabel = create(L"STATIC", L"Group by", SS_LEFT, 0, kGroupLabel);
+    g_groupBy = create(WC_COMBOBOXW, L"", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST, 0, kGroupBy);
+    for (const wchar_t* name : kGroupNames) ComboBox_AddString(g_groupBy, name);
+    ComboBox_SetCurSel(g_groupBy, g_grouping);
+    g_toggleGroups = create(L"BUTTON", L"Open / close all", WS_TABSTOP, 0, kToggleGroups);
+    g_list = create(WC_LISTVIEWW, L"", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
                     WS_EX_CLIENTEDGE, kList);
     g_details = create(L"EDIT", L"", WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
                        WS_EX_CLIENTEDGE, kDetails);
     ListView_SetExtendedListViewStyle(g_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
-    static constexpr const wchar_t* kTitles[] = {L"Time", L"Game", L"What", L"Length", L"Most likely cause", L"Certainty"};
-    for (int i = 0; i < static_cast<int>(ARRAYSIZE(kTitles)); ++i) {
-        LVCOLUMNW column{LVCF_TEXT | LVCF_FMT, i == 3 ? LVCFMT_RIGHT : LVCFMT_LEFT};
+    for (int i = 0; i < kColumnCount; ++i) {
+        LVCOLUMNW column{LVCF_TEXT | LVCF_FMT, i == kColLength ? LVCFMT_RIGHT : LVCFMT_LEFT};
         column.pszText = const_cast<wchar_t*>(kTitles[i]);
         ListView_InsertColumn(g_list, i, &column);
     }
+    ShowSortArrow();
     ApplyFont();
     SetColumnWidths();
 }
 
 void FillCell(LVITEMW& item) {
-    if (!(item.mask & LVIF_TEXT) || item.iItem < 0 || item.iItem >= static_cast<int>(g_rows.size())) return;
-    const auto& f = g_rows[g_rows.size() - 1 - item.iItem].fields;
-    std::wstring text;
-    switch (item.iSubItem) {
-        case 0: text = f[kTime].substr(0, 19); break;
-        case 1: text = f[kGame]; break;
-        case 2: text = f[kKind]; break;
-        case 3: text = f[kKind] == L"FPS drop" ? f[kFps] + L" FPS" : f[kFrameMs] + L" ms"; break;
-        case 4: text = f[kCulprit] == L"game"      ? L"The game itself"
-                       : f[kCulprit] == L"unknown" ? L"Not clear"
-                                                   : f[kCulprit]; break;
-        case 5: text = ConfidenceWord(f[kConfidence]); break;
-    }
-    wcsncpy_s(item.pszText, item.cchTextMax, text.c_str(), _TRUNCATE);
+    if (!(item.mask & LVIF_TEXT) || item.cchTextMax <= 0) return;
+    const Row* row = RowAt(item.iItem);
+    wcsncpy_s(item.pszText, item.cchTextMax, row ? CellText(*row, item.iSubItem).c_str() : L"", _TRUNCATE);
 }
 
 LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
@@ -289,6 +495,19 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             return 0;
         case WM_COMMAND:
             if (LOWORD(wParam) == kStartStop) StartOrStop();
+            if (LOWORD(wParam) == kSearch && HIWORD(wParam) == EN_CHANGE) RebuildList(false);
+            if (LOWORD(wParam) == kToggleGroups) ToggleGroups();
+            if (LOWORD(wParam) == kFindKey) {
+                SetFocus(g_search);
+                Edit_SetSel(g_search, 0, -1);
+            }
+            if (LOWORD(wParam) == IDCANCEL && GetWindowTextLengthW(g_search)) SetWindowTextW(g_search, L"");  // Esc
+            if (LOWORD(wParam) == kGroupBy && HIWORD(wParam) == CBN_SELCHANGE) {
+                RememberCollapsedGroups();
+                g_grouping = static_cast<GroupBy>(ComboBox_GetCurSel(g_groupBy));
+                EnableWindow(g_toggleGroups, g_grouping != kNoGroups);
+                RebuildList(false);
+            }
             if (LOWORD(wParam) == kOpenLogs) ShellExecuteW(window, L"open", LogDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
             return 0;
         case WM_NOTIFY: {
@@ -296,12 +515,14 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lPa
             if (header->idFrom == kList && header->code == LVN_GETDISPINFOW) {
                 FillCell(reinterpret_cast<NMLVDISPINFOW*>(lParam)->item);
             } else if (header->idFrom == kList && header->code == LVN_ITEMCHANGED) {
-                ShowDetails();
+                if (!g_rebuilding) ShowDetails();
+            } else if (header->idFrom == kList && header->code == LVN_COLUMNCLICK) {
+                SortBy(reinterpret_cast<NMLISTVIEW*>(lParam)->iSubItem);
             }
             return 0;
         }
         case WM_GETMINMAXINFO:
-            reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize = {Scale(640), Scale(420)};
+            reinterpret_cast<MINMAXINFO*>(lParam)->ptMinTrackSize = {Scale(700), Scale(420)};
             return 0;
         case WM_DPICHANGED: {
             g_dpi = HIWORD(wParam);
@@ -361,12 +582,14 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     }
     g_dpi = GetDpiForWindow(g_window);
     CreateControls(instance);
-    ShowDetails();
+    RebuildList(false);
     ShowWindow(g_window, show);
 
+    ACCEL findKey{FVIRTKEY | FCONTROL, 'F', kFindKey};
+    const HACCEL keys = CreateAcceleratorTableW(&findKey, 1);
     MSG message;
     while (GetMessageW(&message, nullptr, 0, 0) > 0) {
-        if (IsDialogMessageW(g_window, &message)) continue;
+        if (TranslateAcceleratorW(g_window, keys, &message) || IsDialogMessageW(g_window, &message)) continue;
         TranslateMessage(&message);
         DispatchMessageW(&message);
     }

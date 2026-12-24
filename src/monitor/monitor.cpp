@@ -49,6 +49,44 @@ T ReadAt(const EVENT_RECORD& event, size_t offset) {
     return value;
 }
 
+// Zero-terminated UTF-16 text inside an event. Tabs would break the results file.
+std::string ReadText(const EVENT_RECORD& event, size_t offset) {
+    std::wstring text;
+    for (; offset + sizeof(wchar_t) <= event.UserDataLength; offset += sizeof(wchar_t)) {
+        const wchar_t c = ReadAt<wchar_t>(event, offset);
+        if (!c) break;
+        text += c < L' ' ? L' ' : c;
+    }
+    return Utf8(text);
+}
+
+// The first visible window with a title, or null.
+HWND WindowOf(uint32_t pid) {
+    struct Search { DWORD pid; HWND found; } search{pid, nullptr};
+    EnumWindows([](HWND window, LPARAM parameter) -> BOOL {
+        auto& s = *reinterpret_cast<Search*>(parameter);
+        DWORD owner = 0;
+        GetWindowThreadProcessId(window, &owner);
+        if (owner != s.pid || !IsWindowVisible(window) || !GetWindowTextLengthW(window)) return TRUE;
+        s.found = window;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&search));
+    return search.found;
+}
+
+// "Wuthering Waves (Client-Win64-Shipping.exe)": many games have a file name that says nothing.
+std::string GameLabel(HWND window, const std::string& exe) {
+    wchar_t title[64]{};
+    if (window) GetWindowTextW(window, title, ARRAYSIZE(title));
+    for (wchar_t& c : title) {
+        if (c && c < L' ') c = L' ';
+    }
+    std::string text = Utf8(title);
+    while (!text.empty() && text.back() == ' ') text.pop_back();
+    text.erase(0, text.find_first_not_of(' '));
+    return text.empty() || ToLower(text) == ToLower(exe) ? exe : text + " (" + exe + ")";
+}
+
 bool CoversScreen(HWND window) {
     RECT rect;
     MONITORINFO monitor{sizeof(monitor)};
@@ -247,7 +285,15 @@ void Monitor::OnKernelEvent(const EVENT_RECORD& event) {
                 ring_->Push({tick, 0, thread, cpu, RecordType::Ready});
             }
         } else if (type >= 1 && type <= 4) {  // start, end, and the lists at session start / end
-            if (type != 2) names_->AddThread(ReadAt<uint32_t>(event, 4), ReadAt<uint32_t>(event, 0));
+            const uint32_t pid = ReadAt<uint32_t>(event, 0), thread = ReadAt<uint32_t>(event, 4);
+            if (type != 2) {
+                names_->AddThread(thread, pid);
+                if (pid == gamePid_) names_->AddThreadName(thread, ReadText(event, 72));
+            }
+        } else if (type == 72) {  // a thread was given a name
+            if (ReadAt<uint32_t>(event, 0) == gamePid_) {
+                names_->AddThreadName(ReadAt<uint32_t>(event, 4), ReadText(event, 8));
+            }
         }
     } else if (IsEqualGUID(header.ProviderId, kPerfInfoClass)) {
         const bool dpc = type == 66 || type == 68 || type == 69 || type == 70;
@@ -263,7 +309,7 @@ void Monitor::OnKernelEvent(const EVENT_RECORD& event) {
             const uint64_t duration = (std::min<uint64_t>)(ReadAt<uint64_t>(event, 40), UINT32_MAX);
             const uint64_t bytes = ReadAt<uint32_t>(event, 8);
             ring_->Push({tick, ReadAt<uint32_t>(event, 48) | bytes << 32, static_cast<uint32_t>(duration), cpu,
-                         RecordType::Disk});
+                         type == 10 ? RecordType::DiskRead : RecordType::DiskWrite});
         }
     } else if (IsEqualGUID(header.ProviderId, kPageFaultClass)) {
         if (type == 32 && event.UserDataLength >= 40) {
@@ -287,8 +333,8 @@ void Monitor::OnKernelEvent(const EVENT_RECORD& event) {
         if (!listsLogged_ && tick > kernelStart_ + QpcFrequency() * 2) {
             listsLogged_ = true;
             Log(names_->ThreadCount() ? LogLevel::Info : LogLevel::Error, "trace",
-                "kernel trace knows %zu threads and %zu programs", names_->ThreadCount(),
-                names_->ProcessCount());
+                "kernel trace knows %zu threads and %zu programs, and %zu threads of the game", names_->ThreadCount(),
+                names_->ProcessCount(), names_->NamedThreadCount());
         }
     }
     if (tick > nextPendingEnd_.load(std::memory_order_relaxed)) {
@@ -321,7 +367,7 @@ void Monitor::OnProcessEvent(const EVENT_RECORD& event) {
     }
     names_->AddProcess(pid, name);
     if (type == 1) {
-        ring_->Push({static_cast<uint64_t>(event.EventHeader.TimeStamp.QuadPart), 0, pid, 0,
+        ring_->Push({static_cast<uint64_t>(event.EventHeader.TimeStamp.QuadPart), ReadAt<uint32_t>(event, 12), pid, 0,
                      RecordType::ProcessStart});
     }
 }
@@ -464,7 +510,7 @@ void Monitor::FindGame() {
         if (gamePid_) return;
         for (const auto& [pid, frames] : recentCounts_.back()) {
             if (ToLower(CachedName(pid)) == config_.targetExe) {
-                SetGame(pid, CachedName(pid), "set in config.ini");
+                SetGame(pid, WindowOf(pid), CachedName(pid), "set in config.ini");
                 return;
             }
         }
@@ -492,18 +538,19 @@ void Monitor::FindGame() {
     const bool fullscreen = CoversScreen(window);
     if (!ignored && candidateTicks_ >= (fullscreen ? kTicksFullscreen : kTicksWindowed)) {
         if (gamePid_) ReleaseGame("another game is in front");
-        SetGame(pid, name, fullscreen ? "full screen" : "steady frames in a window");
+        SetGame(pid, window, name, fullscreen ? "full screen" : "steady frames in a window");
         candidatePid_ = 0;
     }
 }
 
-void Monitor::SetGame(uint32_t pid, const std::string& name, const char* why) {
+void Monitor::SetGame(uint32_t pid, HWND window, const std::string& name, const char* why) {
     HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
     if (process ? WaitForSingleObject(process, 0) == WAIT_OBJECT_0 : GetLastError() == ERROR_INVALID_PARAMETER) {
         if (process) CloseHandle(process);
         return;  // it has just closed; these are its last frames
     }
-    gameName_ = name.empty() ? Format("process %u", pid) : name;
+    gameName_ = GameLabel(window, name.empty() ? Format("process %u", pid) : name);
+    memoryUsersLogged_ = false;
     gameProcess_ = process;
     gameSince_ = QpcNow();
     ticksWithoutFrames_ = 0;
@@ -631,11 +678,17 @@ void Monitor::LogHeartbeat() {
     const TraceSession::Stats kernel = kernelTrace_.Query();
     const TraceSession::Stats frames = frameTrace_.Query();
     const uint64_t samples = samplesTotal_;
+    MEMORYSTATUSEX memory{sizeof(memory)};
+    GlobalMemoryStatusEx(&memory);
+    if (memory.dwMemoryLoad > 85 && !memoryUsersLogged_) {
+        LogMemoryUsers();
+        memoryUsersLogged_ = true;
+    }
     Log(LogLevel::Info, "health",
-        "%s %.0f FPS, normal frame %.1f ms, %u stutters, %u ignored | kernel events %.0f/s, lost %lu "
+        "%s %.0f FPS, normal frame %.1f ms, %u stutters, %u ignored, RAM %lu%% free | kernel events %.0f/s, lost %lu "
         "(frames lost %lu), buffers %lu x %lu KB | self: CPU %.2f%% (peak %.2f%%), RAM %.0f MB, on E-cores %.0f%%",
         gameName_.c_str(), fps_.load(), normalMs_.load(), stutters_.load(), ignoredStutters_.load(),
-        static_cast<double>(events - kernelEventsAtHeartbeat_) / seconds, kernel.eventsLost, frames.eventsLost,
+        100 - memory.dwMemoryLoad, static_cast<double>(events - kernelEventsAtHeartbeat_) / seconds, kernel.eventsLost, frames.eventsLost,
         kernel.buffers, kernel.bufferKb, selfCpuPercent_, selfCpuPeak_, selfMemoryMb_,
         samples ? 100.0 * static_cast<double>(samplesOnEfficiency_) / static_cast<double>(samples) : 0.0);
     kernelEventsAtHeartbeat_ = events;
@@ -643,6 +696,35 @@ void Monitor::LogHeartbeat() {
         Log(LogLevel::Warn, "health", "Windows dropped %lu events and %lu buffers: some causes may be incomplete",
             kernel.eventsLost, kernel.realTimeBuffersLost);
     }
+}
+
+// Once per game, when RAM is nearly full: who has it?
+void Monitor::LogMemoryUsers() {
+    std::vector<DWORD> pids(4096);
+    DWORD bytes = 0;
+    if (!EnumProcesses(pids.data(), static_cast<DWORD>(pids.size() * sizeof(DWORD)), &bytes)) return;
+    std::map<std::string, std::pair<double, int>> programs;  // name -> MB, processes
+    for (size_t i = 0; i < bytes / sizeof(DWORD); ++i) {
+        HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pids[i]);
+        if (!process) continue;
+        PROCESS_MEMORY_COUNTERS memory{sizeof(memory)};
+        if (GetProcessMemoryInfo(process, &memory, sizeof(memory))) {
+            auto& [megabytes, count] = programs[ExeNameOf(pids[i])];
+            megabytes += static_cast<double>(memory.WorkingSetSize) / 1048576;
+            ++count;
+        }
+        CloseHandle(process);
+    }
+    std::vector<std::pair<double, std::string>> sorted;
+    for (const auto& [name, use] : programs) {
+        sorted.emplace_back(use.first, use.second > 1 ? Format("%s x%d", name.c_str(), use.second) : name);
+    }
+    std::sort(sorted.rbegin(), sorted.rend());
+    std::string text;
+    for (size_t i = 0; i < sorted.size() && i < 8; ++i) {
+        text += Format("%s%s %.0f MB", i ? ", " : "", sorted[i].second.c_str(), sorted[i].first);
+    }
+    Log(LogLevel::Warn, "health", "RAM is almost full. Largest programs: %s", text.c_str());
 }
 
 // Helps to see why a game was not picked up. Logged only when the list changes.

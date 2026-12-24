@@ -76,13 +76,14 @@ private:
 
     // Main thread
     void FindGame();
-    void SetGame(uint32_t pid, const std::string& name, const char* why);
+    void SetGame(uint32_t pid, HWND window, const std::string& name, const char* why);
     void ReleaseGame(const char* why);
     void StartKernelTrace();
     void StopKernelTrace();
     void CheckTraces();
     void LogHeartbeat();
     void LogPresenters();
+    void LogMemoryUsers();
     double FramesPerSecond(uint32_t pid) const;
     const std::string& CachedName(uint32_t pid);
     void MeasureSelf();
@@ -132,6 +133,7 @@ private:
     HANDLE gameProcess_ = nullptr;
     uint64_t gameSince_ = 0;
     int ticksWithoutFrames_ = 0;
+    bool memoryUsersLogged_ = false;
     std::deque<std::unordered_map<uint32_t, FrameCount>> recentCounts_;  // last 3 ticks
     std::unordered_map<uint32_t, std::string> nameCache_;
     uint32_t candidatePid_ = 0;
