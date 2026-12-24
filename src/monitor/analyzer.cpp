@@ -1,6 +1,7 @@
 #include "analyzer.h"
 
 #include <algorithm>
+#include <cstring>
 #include <map>
 #include <unordered_map>
 
@@ -17,7 +18,13 @@ constexpr uint8_t kReasonQuantumEnd = 30, kReasonDispatchInt = 31, kReasonPreemp
 constexpr uint32_t kUnknownPid = 0;
 constexpr uint32_t kSystemPid = 4;
 constexpr size_t kExtraGameThreads = 3;
-constexpr double kLeadMs = 500;  // looked at before the stutter, for context only
+constexpr double kLeadMs = 500;  // looked at before the stutter, to know what is normal
+
+// What counts as unusual for the game itself
+constexpr double kBusyThread = 0.8;          // share of the stutter one thread was running
+constexpr double kFloodedCpu = 0.6;          // share of all CPU threads used by the game
+constexpr double kLoadingMbPerSecond = 60;
+constexpr double kLoadingMinMb = 5;
 
 // The thread wanted to keep running but lost its core.
 bool WasPushedOff(const Record& r) {
@@ -66,6 +73,7 @@ const char* CauseName(CauseType type) {
         case CauseType::Driver: return "Driver";
         case CauseType::OtherProgramDisk: return "OtherProgramDisk";
         case CauseType::GameDisk: return "GameDisk";
+        case CauseType::GameLoading: return "GameLoading";
         case CauseType::LowMemory: return "LowMemory";
         case CauseType::CpuFull: return "CpuFull";
         case CauseType::GpuWait: return "GpuWait";
@@ -100,7 +108,9 @@ Analysis Analyze(const RecordRing& ring, const AnalysisInput& in, const NameSour
     std::map<std::string, std::map<uint16_t, double>> driverMs;  // driver -> cpu -> ms
     std::map<std::string, double> driverLongestMs;
     std::unordered_map<uint64_t, std::string> driverNames;
-    std::vector<uint32_t> startedPids;
+    std::vector<std::pair<uint32_t, uint32_t>> started;  // pid, parent pid
+    double readBytes = 0, writtenBytes = 0;             // all programs, during the stutter only
+    double loadedBytes = 0;                             // read by the game or by Windows for it
     double slowestDiskMs = 0;
     size_t switches = 0;
 
@@ -185,7 +195,7 @@ Analysis Analyze(const RecordRing& ring, const AnalysisInput& in, const NameSour
         }
 
         if (r.type == RecordType::ProcessStart) {
-            if (r.tick >= leadStart && r.tick < end) startedPids.push_back(r.a);
+            if (r.tick >= leadStart && r.tick < end) started.emplace_back(r.a, r.Thread());
             continue;
         }
 
@@ -202,11 +212,16 @@ Analysis Analyze(const RecordRing& ring, const AnalysisInput& in, const NameSour
                     longest = (std::max)(longest, inWindow);
                 }
                 break;
-            case RecordType::Disk: {
+            case RecordType::DiskRead:
+            case RecordType::DiskWrite: {
                 if (overlapMs(began, r.tick, leadStart) <= 0) break;
                 const uint32_t pid = processOf(r.Thread());
                 diskBytes[pid] += r.Bytes();
                 if (inWindow > 0) {
+                    const bool read = r.type == RecordType::DiskRead;
+                    (read ? readBytes : writtenBytes) += r.Bytes();
+                    // Windows' file cache reads ahead on behalf of programs, as "System".
+                    if (read && (pid == in.gamePid || pid == kSystemPid)) loadedBytes += r.Bytes();
                     slowestDiskMs = (std::max)(slowestDiskMs, static_cast<double>(r.a) / in.ticksPerMs);
                     if (pid == in.gamePid) gameDiskMs[r.Thread()] += inWindow;
                 }
@@ -242,8 +257,23 @@ Analysis Analyze(const RecordRing& ring, const AnalysisInput& in, const NameSour
     }
     const double capacityMs = windowMs * in.cpuCount;
     const double cpuUse = Clamp01(busyMs / capacityMs);
-    const double drawThreadUse = Clamp01(threadMs[in.stutter.threadId] / windowMs);
     const double gameCores = processMs[in.gamePid] / windowMs;
+    // The same just before the stutter, to tell unusual from normal for this game.
+    const double leadMs = oldest < start ? (std::min)(kLeadMs, static_cast<double>(start - oldest) / in.ticksPerMs) : 0;
+    const auto useBefore = [&](uint32_t thread) {
+        const auto total = gameThreadMs.find(thread);
+        if (total == gameThreadMs.end() || leadMs < 1) return 0.0;
+        return Clamp01((total->second - threadMs[thread]) / leadMs);
+    };
+    double gameCoresBefore = 0;
+    for (const auto& [thread, ms] : gameThreadMs) gameCoresBefore += useBefore(thread);
+    std::unordered_map<uint32_t, double> gameThreadUse;  // share of the stutter
+    for (const auto& [thread, ms] : gameThreadMs) gameThreadUse[thread] = Clamp01(threadMs[thread] / windowMs);
+    const auto busiestThreads = TopEntries(gameThreadUse, 5);
+    const auto threadLabel = [&](uint32_t thread) {
+        const std::string name = names.ThreadName(thread);
+        return name.empty() ? Format("thread %u", thread) : name;
+    };
 
     const auto label = [&](uint32_t pid) -> std::string {
         if (pid == in.gamePid) return "game";
@@ -256,7 +286,7 @@ Analysis Analyze(const RecordRing& ring, const AnalysisInput& in, const NameSour
         out.causes.push_back({type, std::move(culprit), pid, ms, Clamp01(confidence), std::move(text)});
     };
     const auto justStarted = [&](uint32_t pid) {
-        return std::find(startedPids.begin(), startedPids.end(), pid) != startedPids.end();
+        return std::any_of(started.begin(), started.end(), [&](const auto& s) { return s.first == pid; });
     };
 
     // --- Focus change ---
@@ -274,10 +304,10 @@ Analysis Analyze(const RecordRing& ring, const AnalysisInput& in, const NameSour
     }
     for (const auto& [pid, ms] : TopEntries(stolenMs, 3)) {
         if (ms < 1 || pid == in.gamePid || pid == kUnknownPid) continue;
-        const bool started = justStarted(pid);
-        add(CauseType::OtherProgramCpu, label(pid), pid, ms, 0.95 * ms / excessMs + (started ? 0.1 : 0),
+        const bool isNew = justStarted(pid);
+        add(CauseType::OtherProgramCpu, label(pid), pid, ms, 0.95 * ms / excessMs + (isNew ? 0.1 : 0),
             Format("%s%s kept the game off the CPU for %.1f ms", label(pid).c_str(),
-                   started ? " had just started and" : "", ms));
+                   isNew ? " had just started and" : "", ms));
     }
 
     // --- Drivers ---
@@ -286,10 +316,11 @@ Analysis Analyze(const RecordRing& ring, const AnalysisInput& in, const NameSour
         for (const auto& [cpu, ms] : perCpu) driverWorst[driver] = (std::max)(driverWorst[driver], ms);
     }
     for (const auto& [driver, ms] : TopEntries(driverWorst, 2)) {
-        if (ms < 1) continue;
-        // Many short interrupts are normal over a long window; one long one is not.
+        // Many short interrupts are normal; one long one, or a core lost to them, is not.
         const double share = ms / excessMs;
-        const double weight = driverLongestMs[driver] >= 1 ? 0.9 : 0.5;
+        const bool longBlock = driverLongestMs[driver] >= 0.5;
+        if (ms < 1 || (!longBlock && share < 0.3)) continue;
+        const double weight = longBlock ? 0.9 : 0.5;
         add(CauseType::Driver, driver, 0, ms, weight * share,
             Format("Driver %s blocked a CPU core for %.1f ms (longest single block %.2f ms)",
                    driver.c_str(), ms, driverLongestMs[driver]));
@@ -315,7 +346,7 @@ Analysis Analyze(const RecordRing& ring, const AnalysisInput& in, const NameSour
         double busiestBytes = 0;
         for (const auto& [pid, bytes] : diskBytes) {
             totalBytes += bytes;
-            if (pid != in.gamePid && pid != kUnknownPid && bytes > busiestBytes) {
+            if (pid != in.gamePid && pid != kUnknownPid && pid != kSystemPid && bytes > busiestBytes) {
                 busiestPid = pid;
                 busiestBytes = bytes;
             }
@@ -329,7 +360,7 @@ Analysis Analyze(const RecordRing& ring, const AnalysisInput& in, const NameSour
                 Format("%s was using the disk (%.0f MB) while the game waited %.1f ms for it",
                        label(busiestPid).c_str(), busiestBytes / 1048576, diskWaitMs));
         } else {
-            add(CauseType::GameDisk, "game", in.gamePid, diskWaitMs, diskConfidence,
+            add(CauseType::GameDisk, "game (waiting for the disk)", in.gamePid, diskWaitMs, diskConfidence,
                 Format("The game waited %.1f ms for its own files to load from disk", diskWaitMs));
         }
     }
@@ -360,24 +391,39 @@ Analysis Analyze(const RecordRing& ring, const AnalysisInput& in, const NameSour
                    in.stutter.presentCallMs));
     }
     if (out.coverage > 0.5) {
-        const double selfMs = processMs[in.gamePid] > 0 ? drawThreadUse * windowMs : 0;
-        if (drawThreadUse >= 0.6) {
-            add(CauseType::GameCpu, "game", in.gamePid, selfMs, 0.7 * drawThreadUse,
-                Format("The game's own drawing thread was busy %.0f%% of the time "
-                       "(loading, shader compiling or heavy work)", drawThreadUse * 100));
-        } else if (gameCores >= 2) {
-            add(CauseType::GameCpu, "game", in.gamePid, selfMs, 0.4,
-                Format("The game was busy on %.1f cores in the background "
-                       "(typical for loading or shader compiling)", gameCores));
-        } else {
+        const size_t before = out.causes.size();
+        const double loadedMb = loadedBytes / 1048576;
+        const double loadRate = loadedMb / windowMs * 1000;
+        if (loadedMb >= kLoadingMinMb && loadRate >= kLoadingMbPerSecond) {
+            add(CauseType::GameLoading, "game (loading data)", in.gamePid, 0,
+                0.45 + 0.25 * Clamp01(loadRate / 500),
+                Format("The game was loading: %.0f MB came from the disk during this moment", loadedMb));
+        }
+        if (gameCores >= kFloodedCpu * in.cpuCount) {
+            add(CauseType::GameCpu, "game (using the whole CPU)", in.gamePid, 0, 0.7,
+                Format("The game used %.0f of %d CPU threads at once, normally %.0f. "
+                       "Typical for shader compiling", gameCores, in.cpuCount, gameCoresBefore));
+        }
+        // The first thread that is much busier than before. One that is always busy proves nothing.
+        for (const auto& [thread, use] : busiestThreads) {
+            if (use < kBusyThread || useBefore(thread) >= kBusyThread) continue;
+            // "Worker #3" and "Worker #7" do the same job: leave the number out of the name.
+            std::string job = names.ThreadName(thread);
+            while (!job.empty() && strchr("0123456789 #-_:", job.back())) job.pop_back();
+            add(CauseType::GameCpu, "game (" + (job.empty() ? "one thread" : job) + " busy)", in.gamePid, use * windowMs, 0.65 * use,
+                Format("The game's own %s worked for %.0f%% of this moment, before it was %.0f%%",
+                       threadLabel(thread).c_str(), use * 100, useBefore(thread) * 100));
+            break;
+        }
+        if (out.causes.size() == before) {
             add(CauseType::Unknown, "unknown", 0, 0, 0.2,
-                "Nothing outside the game was in its way: it was waiting on itself or the GPU");
+                "No other program was in the way. The game was waiting for the GPU or for itself");
         }
     } else {
         add(CauseType::Unknown, "unknown", 0, 0, 0.1, "Not enough system data was recorded to tell");
     }
 
-    std::erase_if(out.causes, [](const Cause& c) { return c.confidence < 0.05; });
+    std::erase_if(out.causes, [](const Cause& c) { return c.confidence < 0.1; });
     if (out.causes.empty()) add(CauseType::Unknown, "unknown", 0, 0, 0.1, "Nothing clear was found");
     std::stable_sort(out.causes.begin(), out.causes.end(),
                      [](const Cause& l, const Cause& r) { return l.confidence > r.confidence; });
@@ -398,13 +444,19 @@ Analysis Analyze(const RecordRing& ring, const AnalysisInput& in, const NameSour
         return text.empty() ? std::string("none") : text;
     };
     out.evidence.push_back(Format(
-        "Recorded %.0f%% of the window, %zu thread switches, CPU %.0f%% busy, RAM %u%% free",
-        out.coverage * 100, switches, cpuUse * 100, in.freeMemoryPercent));
-    out.evidence.push_back(Format("Drawing thread %u ran %.0f%% of the time, %.1f ms inside Present",
-                                  in.stutter.threadId, drawThreadUse * 100, in.stutter.presentCallMs));
+        "Recorded %.0f%% of the window, %zu thread switches, CPU %.0f%% busy, RAM %u%% free, %.1f ms inside Present",
+        out.coverage * 100, switches, cpuUse * 100, in.freeMemoryPercent, in.stutter.presentCallMs));
+    std::string busiest;
+    for (const auto& [thread, use] : busiestThreads) {
+        busiest += Format("%s%s %.0f%% (before: %.0f%%)", busiest.empty() ? "" : ", ", threadLabel(thread).c_str(),
+                          use * 100, useBefore(thread) * 100);
+    }
+    out.evidence.push_back(Format("Game used %.1f CPU threads (before: %.1f). Busiest: ", gameCores, gameCoresBefore) +
+                           (busiest.empty() ? "none" : busiest));
     out.evidence.push_back("CPU time: " + listProcesses(processMs, 1, " ms", 0.1));
     out.evidence.push_back("Kept game threads waiting: " + listProcesses(stolenMs, 1, " ms", 0.05));
-    out.evidence.push_back(Format("Disk (slowest %.1f ms): ", slowestDiskMs) +
+    out.evidence.push_back(Format("Disk: read %.0f MB, wrote %.0f MB, slowest %.1f ms. With the half second before: ",
+                                  readBytes / 1048576, writtenBytes / 1048576, slowestDiskMs) +
                            listProcesses(diskBytes, 1.0 / 1048576, " MB", 0.1));
     std::string drivers;
     for (const auto& [driver, ms] : TopEntries(driverWorst, 5)) {
@@ -412,10 +464,12 @@ Analysis Analyze(const RecordRing& ring, const AnalysisInput& in, const NameSour
                           driverLongestMs[driver]);
     }
     out.evidence.push_back("Drivers, worst core: " + (drivers.empty() ? "none" : drivers));
-    if (!startedPids.empty()) {
-        std::string started;
-        for (uint32_t pid : startedPids) started += (started.empty() ? "" : ", ") + label(pid);
-        out.evidence.push_back("Programs that just started: " + started);
+    if (!started.empty()) {
+        std::string list;
+        for (const auto& [pid, parent] : started) {
+            list += (list.empty() ? "" : ", ") + label(pid) + " (started by " + label(parent) + ")";
+        }
+        out.evidence.push_back("Programs that just started: " + list);
     }
     return out;
 }

@@ -29,13 +29,13 @@ Two programs, so the window can stay closed while you play:
 |---|---|---|---|
 | 1. Foundation | Logging, crash reports, config, E-core placement | Unit tests | Done |
 | 2. Frames | Game detection, frame times, stutter / freeze / FPS drop detection | Unit tests, `run-test.ps1` | Done, tested live |
-| 3. Causes | CPU stolen by other programs, drivers, disk, low memory, focus changes, GPU wait | Unit tests with made-up events, `run-test.ps1` | Written, unit tested. Not yet run live |
-| 4. Window | Stutter list, details, most common causes, start / stop | Run by hand | Done |
+| 3. Causes | CPU stolen by other programs, drivers, disk, low memory, focus changes, GPU wait | Unit tests with made-up events, `run-test.ps1` | Done. First live run on 2026-12-24 worked, no events lost |
+| 4. Window | Stutter list, details, most common causes, start / stop, grouping, sorting, search | Window driven by a script | Done |
 | 5. Install and test | `build-installer.ps1`, the setup file, `run-test.ps1` with a fake game and a fake background program | Run on this PC | Installer done. `run-test.ps1` waits for its first run as administrator |
-| 6. Real games | Play, read the logs, fix wrong or missed results, measure CPU and RAM | Logs from real sessions | Next |
+| 6. Real games | Play, read the logs, fix wrong or missed results, measure CPU and RAM | Logs from real sessions | Started: Wuthering Waves, 12 minutes. It used under 0.2% CPU and 31 MB. The rules for causes inside the game were too vague and were rewritten in 0.5.0. Next: check them in a new session |
 | 7. Later | Detect other programs using the GPU, file names for slow disk reads, start with Windows, overlay | - | Later |
 
-Phase 6 needs an administrator session and a real game.
+Phase 6 needs a real game, played with monitoring on.
 
 ## Known limits
 

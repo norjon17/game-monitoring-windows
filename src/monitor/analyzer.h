@@ -9,13 +9,13 @@
 
 namespace gm {
 
-enum class RecordType : uint8_t { Switch, Ready, Dpc, Isr, Disk, HardFault, ProcessStart };
+enum class RecordType : uint8_t { Switch, Ready, Dpc, Isr, DiskRead, DiskWrite, HardFault, ProcessStart };
 
 // One kernel event. Kept small: hundreds of thousands are held in memory.
 struct Record {
     uint64_t tick;
     uint64_t b;      // Switch: old thread | state << 32 | reason << 40. Dpc/Isr: routine address.
-                     // Disk/HardFault: thread | bytes << 32
+                     // DiskRead/DiskWrite/HardFault: thread | bytes << 32. ProcessStart: parent pid
     uint32_t a;      // Switch: new thread. Ready: thread. ProcessStart: pid. Others: duration in ticks
     uint16_t cpu;
     RecordType type;
@@ -60,19 +60,20 @@ class NameSource {
 public:
     virtual ~NameSource() = default;
     virtual uint32_t ProcessOfThread(uint32_t threadId) const = 0;  // 0 = unknown
+    virtual std::string ThreadName(uint32_t threadId) const = 0;    // "" = has no name
     virtual std::string ProcessName(uint32_t pid) const = 0;
     virtual std::string DriverAt(uint64_t address) const = 0;
 };
 
 enum class CauseType {
-    FocusChange, OtherProgramCpu, Driver, OtherProgramDisk, GameDisk, LowMemory, CpuFull,
-    GpuWait, GameCpu, Unknown
+    FocusChange, OtherProgramCpu, Driver, OtherProgramDisk, GameDisk, GameLoading, LowMemory,
+    CpuFull, GpuWait, GameCpu, Unknown
 };
 const char* CauseName(CauseType type);
 
 struct Cause {
     CauseType type = CauseType::Unknown;
-    std::string culprit;       // program or driver name, or "game"
+    std::string culprit;       // program or driver name, or "game (what it was doing)"
     uint32_t pid = 0;          // 0 when the culprit is not a program
     double explainedMs = 0;    // how much of the lost time this accounts for
     double confidence = 0;     // 0..1

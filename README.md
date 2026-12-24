@@ -26,7 +26,7 @@ This compiles the program, runs the unit tests and writes the setup file to the 
 
 | Option | What it does |
 |---|---|
-| `-Version 0.4.0` | Sets a new version number first |
+| `-Version 0.6.0` | Sets a new version number first |
 | `-Install` | Starts the setup file when it is ready |
 
 It needs **Visual Studio 2022** with *Desktop development with C++* (the free Community edition or Build Tools), and tells you what to install if something is missing.
@@ -39,6 +39,12 @@ The version number is stored in the `VERSION` file. Changes are listed in [CHANG
 2. Click **Start monitoring** and accept the Windows prompt. Windows only allows tracing with administrator rights.
 3. Play. You can close the window; a gamepad icon stays in the tray (it may be behind the ^ arrow).
 4. After a stutter, open the window and click a line to see the details.
+
+| To | Do this |
+|---|---|
+| See which programs cause the most stutters | **Group by: Program / cause**, then **Open / close all** |
+| Find the worst ones | Click the **Length** column. Click again to turn the order around |
+| Find a program, driver, game or time | Type in the search box (Ctrl+F). It also looks inside the details. Esc clears it |
 
 | Tray icon | Meaning |
 |---|---|
@@ -56,7 +62,9 @@ To stop, right-click the tray icon and choose **Stop and exit**.
 | A driver such as `nvlddmkm.sys` | Update or reinstall that driver |
 | GPU could not keep up | Lower the graphics settings or limit the FPS |
 | Low memory | Close programs that use a lot of RAM |
-| The game itself | Often loading or shader compiling. Usually better on the second run |
+| The game: using the whole CPU | Often shader compiling. Usually better on the second run |
+| The game: loading data | Normal on loading screens. During play, close programs that use the disk or a lot of RAM |
+| The game: a thread name + busy | The game's own work. Lower CPU-heavy settings such as crowds, shadows or view distance |
 | Not clear | Nothing outside the game was in its way |
 
 ## Test
@@ -81,7 +89,7 @@ On this PC, logs are in the `logs` folder of this project. On a PC where you onl
 | `setup.log`, `build.log` | Output of the setup file and of `build-installer.ps1` |
 | `ui.log`, `crash-*.dmp` | Window problems and crashes |
 
-Logs contain program names and times. They stay on your PC.
+Logs contain program names, game window titles and times. They stay on your PC.
 
 ## Settings
 

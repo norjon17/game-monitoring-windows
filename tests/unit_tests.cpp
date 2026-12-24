@@ -110,18 +110,20 @@ void StutterBurstIsNotSpam() {
 // ---- Analyzer ----
 
 constexpr uint32_t kGame = 100, kChrome = 200, kDefender = 300;
-constexpr uint32_t kDraw = 1001, kWorker = 1002, kChromeThread = 2001, kDefenderThread = 3001;
+constexpr uint32_t kDraw = 1001, kWorker = 1002, kChromeThread = 2001, kDefenderThread = 3001, kSystemThread = 44;
 constexpr uint8_t kStateReady = 1, kStateWaiting = 5, kPreempted = 32, kUserRequest = 6;
 constexpr uint64_t kGpuDriver = 0xFFFFF80010000000;
 
 class TestNames : public NameSource {
 public:
     uint32_t ProcessOfThread(uint32_t thread) const override {
-        return thread == kDraw || thread == kWorker ? kGame
+        return thread >= kDraw && thread <= kDraw + 9 ? kGame
+               : thread == kSystemThread            ? 4
                : thread == kChromeThread            ? kChrome
                : thread == kDefenderThread          ? kDefender
                                                     : 0;
     }
+    std::string ThreadName(uint32_t thread) const override { return thread == kWorker ? "Worker #3" : ""; }
     std::string ProcessName(uint32_t pid) const override {
         return pid == kChrome ? "chrome.exe" : pid == kDefender ? "MsMpEng.exe" : "game.exe";
     }
@@ -232,7 +234,7 @@ void DiskWaits() {
     const auto build = [](Scene& scene, uint64_t otherBytes) {
         scene.Run(990, 0, kDraw, 0, false);
         scene.Run(1005, 0, 0, kDraw, false);
-        if (otherBytes) scene.Timed(RecordType::Disk, 900, 1050, Io(kDefenderThread, otherBytes));
+        if (otherBytes) scene.Timed(RecordType::DiskRead, 900, 1050, Io(kDefenderThread, otherBytes));
         scene.Timed(RecordType::HardFault, 1005, 1094, Io(kDraw, 65536));
         scene.Run(1094, 0, kDraw, 0, false);
     };
@@ -246,6 +248,60 @@ void DiskWaits() {
     CHECK(other.causes[0].culprit == "MsMpEng.exe");
     CHECK(own.causes[0].type == CauseType::GameDisk);
     CHECK(memory.causes[0].type == CauseType::LowMemory);
+}
+
+bool Mentions(const Analysis& a, const char* text) {
+    for (const std::string& line : a.evidence) {
+        if (line.find(text) != std::string::npos) return true;
+    }
+    return false;
+}
+
+void ThreadThatIsAlwaysBusyProvesNothing() {
+    Scene scene;
+    scene.Run(300, 0, kDraw, 0, false);
+    const Analysis a = scene.Go();
+    CHECK(a.causes[0].type == CauseType::Unknown);
+    CHECK(a.causes[0].culprit == "unknown");
+}
+
+void SuddenlyBusyThreadIsNamed() {
+    Scene scene;
+    scene.Run(995, 1, kWorker, 0, false);
+    const Analysis a = scene.Go();
+    CHECK(a.causes[0].type == CauseType::GameCpu);
+    CHECK(a.causes[0].culprit == "game (Worker busy)");  // without the number
+    CHECK(a.causes[0].text.find("Worker #3") != std::string::npos);
+    CHECK(Mentions(a, "Worker #3 100% (before: 1%)"));
+}
+
+void GameUsingAllCoresIsReported() {
+    Scene scene;
+    for (uint16_t cpu = 0; cpu < 3; ++cpu) scene.Run(995, cpu, kDraw + cpu, 0, false);
+    const Analysis a = scene.Go();
+    CHECK(a.causes[0].culprit == "game (using the whole CPU)");
+    CHECK(a.causes[0].confidence >= 0.7);
+}
+
+void LoadingIsReported() {
+    Scene reading, writing;
+    reading.Timed(RecordType::DiskRead, 1005, 1080, Io(kSystemThread, 40 << 20));
+    writing.Timed(RecordType::DiskWrite, 1005, 1080, Io(kSystemThread, 40 << 20));
+    CHECK(reading.Go().causes[0].type == CauseType::GameLoading);
+    CHECK(writing.Go().causes[0].type == CauseType::Unknown);
+}
+
+void WindowsItselfIsNotBlamedForTheDisk() {
+    Scene scene;
+    scene.Timed(RecordType::DiskWrite, 900, 1050, Io(kSystemThread, 80 << 20));
+    scene.Timed(RecordType::HardFault, 1005, 1094, Io(kDraw, 65536));
+    for (const Cause& c : scene.Go().causes) CHECK(c.type != CauseType::OtherProgramDisk);
+}
+
+void StartedProgramsShowTheirParent() {
+    Scene scene;
+    scene.ring.Push({Ms(1010), kDefender, kChrome, 0, RecordType::ProcessStart});
+    CHECK(Mentions(scene.Go(), "chrome.exe (started by MsMpEng.exe)"));
 }
 
 void GpuWait() {
@@ -321,6 +377,12 @@ int main() {
     DriverBlocksCore();
     TinyInterruptsDoNotMatter();
     DiskWaits();
+    ThreadThatIsAlwaysBusyProvesNothing();
+    SuddenlyBusyThreadIsNamed();
+    GameUsingAllCoresIsReported();
+    LoadingIsReported();
+    WindowsItselfIsNotBlamedForTheDisk();
+    StartedProgramsShowTheirParent();
     GpuWait();
     FocusChangeWins();
     NoDataIsAdmitted();

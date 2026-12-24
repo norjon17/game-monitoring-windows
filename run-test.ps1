@@ -61,7 +61,7 @@ $truth = @(Read-Table $truthFile)
 if (-not $truth) { Write-Host "No test run found in $logs" -ForegroundColor Red; exit 1 }
 $first = [datetime]$truth[0].time
 $found = @(Read-Table (Join-Path $logs 'stutters.tsv') | Where-Object {
-    $_.game -eq 'StutterTest.exe' -and [datetime]$_.time -ge $first.AddSeconds(-15) -and [datetime]$_.time -le $first.AddSeconds(60)
+    $_.game -like '*StutterTest.exe*' -and [datetime]$_.time -ge $first.AddSeconds(-15) -and [datetime]$_.time -le $first.AddSeconds(60)
 })
 
 Write-Result "Test run of $($truth[0].time)"
@@ -89,7 +89,7 @@ $extra = @($found | Where-Object { $matched -notcontains $_ })
 Write-Result "$passed of $($truth.Count) steps passed, $($extra.Count) extra stutters outside the planned ones"
 foreach ($r in $extra) { Write-Result ("      extra: {0} {1} {2} ms, {3} {4}" -f $r.time, $r.kind, $r.frame_ms, $r.cause, $r.culprit) Yellow }
 $monitorLog = Join-Path $logs 'monitor.log'
-$health = if (Test-Path $monitorLog) { Select-String -Path $monitorLog -Pattern 'StutterTest\.exe .*self: (.*)$' }
+$health = if (Test-Path $monitorLog) { Select-String -Path $monitorLog -Pattern 'StutterTest\.exe.* self: (.*)$' }
 $health = $health | Select-Object -Last 1
 if ($health) { Write-Result "The monitor itself used: $($health.Matches[0].Groups[1].Value)" }
 
